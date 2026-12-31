@@ -4,29 +4,140 @@ on:
   workflow_dispatch:
     inputs:
       boards:
-        description: "Space-separated board slugs (e.g. g7615av5 sk_d840l sk_d849l g100)"
-        required: true
-        default: "g7615av5 sk_d840l"
+        description: "Board slugs to build: 'all' (default) or space-separated slugs (e.g. 'g7615av5 sk_d840l')"
+        required: false
+        default: "all"
       include_probe:
-        description: "Also build per-board read-only *_probe targets"
+        description: "Also build per-board read-only *_probe targets + generic zx279132/zx279133 probes"
         required: false
         type: boolean
         default: true
+      release_tag:
+        description: "Publish a GitHub Release with this tag (e.g. v2026.10). Leave empty to only build artifacts."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark the published release as a pre-release"
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
+    tags:
+      - "v*"
     paths:
       - .github/workflows/build-installers.yml
+      - tools/zwrt_zte/ci_release.py
 
 permissions:
   contents: read
 
 env:
   CROSS_COMPILE: aarch64-linux-gnu-
+  # Number of build targets (production image + probe image) per parallel job.
+  # All 72 targets (35 boards x 2 + 2 generic probes) are split into 6 jobs.
+  ZWRT_CI_GROUP_SIZE: "12"
 
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      targets: ${{ steps.plan.outputs.targets }}
+      target_count: ${{ steps.plan.outputs.target_count }}
+      prod_count: ${{ steps.plan.outputs.prod_count }}
+      probe_count: ${{ steps.plan.outputs.probe_count }}
+      publish: ${{ steps.plan.outputs.publish }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install device-tree-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends device-tree-compiler
+
+      - name: Verify board profile generator reproducibility
+        run: |
+          set -euxo pipefail
+          python3 tools/zwrt_zte/zwrt_dts_to_uboot.py --uboot-root .
+          git diff --exit-code
+
+      - name: Resolve build plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_BOARDS: ${{ inputs.boards }}
+          INPUT_INCLUDE_PROBE: ${{ inputs.include_probe }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          BOARDS="${INPUT_BOARDS:-all}"
+          INCLUDE_PROBE="1"
+          case "${INPUT_INCLUDE_PROBE:-true}" in
+            false|False|FALSE|0|no|NO) INCLUDE_PROBE="0" ;;
+          esac
+          TAG=""
+          PRERELEASE="0"
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            # Pushing a v* tag builds every board + probe and publishes a Release.
+            BOARDS="all"
+            INCLUDE_PROBE="1"
+            TAG="${REF_NAME}"
+          else
+            TAG="${INPUT_RELEASE_TAG:-}"
+            case "${INPUT_PRERELEASE:-false}" in
+              true|True|TRUE|1|yes|YES) PRERELEASE="1" ;;
+            esac
+          fi
+          python3 tools/zwrt_zte/ci_release.py plan \
+            --boards "${BOARDS}" \
+            --include-probe "${INCLUDE_PROBE}" \
+            --group-size "${ZWRT_CI_GROUP_SIZE}" \
+            --github-output "${GITHUB_OUTPUT}"
+          echo "plan_boards=${BOARDS}" >> "${GITHUB_OUTPUT}"
+          echo "plan_include_probe=${INCLUDE_PROBE}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${TAG}" ]]; then
+            echo "publish=1" >> "${GITHUB_OUTPUT}"
+          else
+            echo "publish=0" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build plan summary
+        env:
+          PLAN_MATRIX: ${{ steps.plan.outputs.matrix }}
+          PLAN_TARGETS: ${{ steps.plan.outputs.target_count }}
+          PLAN_PROD: ${{ steps.plan.outputs.prod_count }}
+          PLAN_PROBE: ${{ steps.plan.outputs.probe_count }}
+          PLAN_TAG: ${{ steps.plan.outputs.release_tag }}
+          PLAN_PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          GROUPS="$(python3 -c 'import json, os; print(len(json.loads(os.environ["PLAN_MATRIX"])))')"
+          {
+            echo "### ZWRT U-Boot CI plan"
+            echo ""
+            echo "- targets: ${PLAN_TARGETS} (production: ${PLAN_PROD}, probe: ${PLAN_PROBE})"
+            echo "- matrix groups: ${GROUPS}"
+            echo "- release: ${PLAN_TAG:-(not publishing)} (prerelease=${PLAN_PRERELEASE})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,28 +150,13 @@ jobs:
             libssl-dev libgnutls28-dev uuid-dev swig device-tree-compiler \
             python3 python3-dev python3-setuptools python3-pyelftools
 
-      - name: Verify board profile generator reproducibility
-        run: |
-          set -euxo pipefail
-          python3 tools/zwrt_zte/zwrt_dts_to_uboot.py --uboot-root .
-          git diff --exit-code
-
       - name: Build U-Boot images
         env:
-          BOARDS_INPUT: ${{ inputs.boards || 'g7615av5 sk_d840l' }}
-          INCLUDE_PROBE: ${{ inputs.include_probe == false && '0' || '1' }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euxo pipefail
-          read -r -a SLUGS <<< "$BOARDS_INPUT"
-          TARGETS=()
-          for slug in "${SLUGS[@]}"; do
-            TARGETS+=("$slug")
-            if [[ "$INCLUDE_PROBE" == "1" && "$slug" != *_probe && -f "configs/zte_${slug}_probe_defconfig" ]]; then
-              TARGETS+=("${slug}_probe")
-            fi
-          done
           mkdir -p out
-          BOARDS_FILTER="${TARGETS[*]}" bash tools/zwrt_zte/build_all_zwrt_zte.sh out
+          BOARDS_FILTER="${TARGETS}" bash tools/zwrt_zte/build_all_zwrt_zte.sh out
           ls -lh out/*.uimg out/zwrt-bootctl-linux-arm64
 
       - name: Run host regression tests
@@ -70,12 +166,10 @@ jobs:
 
       - name: Build static ARM64 installers
         env:
-          BOARDS_INPUT: ${{ inputs.boards || 'g7615av5 sk_d840l' }}
+          PROD_BOARDS: ${{ matrix.boards }}
         run: |
           set -euxo pipefail
-          read -r -a SLUGS <<< "$BOARDS_INPUT"
-          for slug in "${SLUGS[@]}"; do
-            [[ "$slug" == *_probe ]] && continue
+          for slug in ${PROD_BOARDS}; do
             uimg="$(ls -1 out/${slug}-zx27913*-uboot*.uimg 2>/dev/null | head -n 1 || true)"
             test -s "$uimg"
             bash tools/zwrt_zte/build_installer.sh \
@@ -85,22 +179,112 @@ jobs:
               "out/zwrt-uboot-install-${slug}"
             file "out/zwrt-uboot-install-${slug}"
           done
-          (
-            cd out
-            shopt -s nullglob
-            files=(*.uimg zwrt-uboot-install-* zwrt-bootctl-linux-arm64)
-            sha256sum "${files[@]}" > SHA256SUMS.txt
-          )
-          cat out/SHA256SUMS.txt
 
-      - name: Upload build artifacts
+      - name: Collect group artifacts
+        run: |
+          set -euxo pipefail
+          rm -rf stage && mkdir -p stage
+          shopt -s nullglob
+          files=(out/*.uimg out/*.sym out/zwrt-uboot-install-* out/zwrt-bootctl-linux-arm64)
+          test "${#files[@]}" -gt 0
+          cp -f "${files[@]}" stage/
+          ls -lh stage/ | head -40
+
+      - name: Upload group artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zwrt-uboot-artifacts
-          path: |
-            out/*.uimg
-            out/*.sym
-            out/zwrt-uboot-install-*
-            out/zwrt-bootctl-linux-arm64
-            out/SHA256SUMS.txt
+          name: zwrt-uboot-group-${{ matrix.group }}
+          path: stage/*
           if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [prepare, build]
+    if: ${{ needs.prepare.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      TARGETS: ${{ needs.prepare.outputs.targets }}
+      TARGET_COUNT: ${{ needs.prepare.outputs.target_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all group artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zwrt-uboot-group-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify assembled artifacts
+        run: |
+          set -euxo pipefail
+          python3 tools/zwrt_zte/ci_release.py verify --dist dist --targets "${TARGETS}"
+
+      - name: Run full host regression tests
+        run: |
+          set -euxo pipefail
+          python3 tools/zwrt_zte/test_zwrt_uboot_host.py dist/*.uimg
+
+      - name: Generate checksums, release notes and bundle
+        run: |
+          set -euxo pipefail
+          (
+            cd dist
+            shopt -s nullglob
+            files=(*.uimg *.sym zwrt-uboot-install-* zwrt-bootctl-linux-arm64)
+            sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
+          )
+          SAFE_TAG="${RELEASE_TAG//\//-}"
+          ZIP_NAME="zwrt-uboot-all-${SAFE_TAG:-${GITHUB_SHA:0:7}}.zip"
+          python3 tools/zwrt_zte/ci_release.py notes \
+            --dist dist \
+            --targets "${TARGETS}" \
+            --tag "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "${GITHUB_SHA}" \
+            --zip-name "${ZIP_NAME}" \
+            --out dist/RELEASE_NOTES.md
+          (
+            cd dist
+            zip -9 -q -r "../${ZIP_NAME}" . -x "*.zip"
+          )
+          mv "${ZIP_NAME}" dist/
+          ls -lh dist/SHA256SUMS.txt dist/RELEASE_NOTES.md "dist/${ZIP_NAME}"
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-uboot-all
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.publish == '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          TITLE="ZWRT U-Boot 2026.10 ${RELEASE_TAG}"
+          EXTRA=()
+          if [[ "${PRERELEASE}" == "1" ]]; then
+            EXTRA+=(--prerelease)
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --title "${TITLE}" \
+              --notes-file dist/RELEASE_NOTES.md "${EXTRA[@]}"
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" dist/* \
+              --title "${TITLE}" \
+              --target "${GITHUB_SHA}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              "${EXTRA[@]}"
+          fi
+          echo "### Release published" >> "$GITHUB_STEP_SUMMARY"
+          echo "- tag: ${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- assets: $(gh release view "${RELEASE_TAG}" --json assets --jq '.assets | length')" >> "$GITHUB_STEP_SUMMARY"

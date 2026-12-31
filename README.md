@@ -258,11 +258,29 @@ out/build_g7615av5/tools/mkimage -A arm64 -O u-boot -T standalone -C none \
 
 如需编译只读探针版，使用 `zte_<board>_probe_defconfig` 即可。
 
+> 注：为满足 256 KiB 单槽上限，`zwrt_dts_to_uboot.py` 生成的 defconfig 统一关闭 `CONFIG_CMDLINE_EDITING`（仅影响串口交互命令行的行编辑/历史，Web Failsafe CLI 与 `run_command` 路径不受影响），为全部机型释放约 2.4 KiB 空间。
+
 ### 3. 运行主机自动化回归测试
 ```bash
 python3 tools/zwrt_zte/test_zwrt_uboot_host.py out/u-boot-zwrt-*.uimg
 ```
 覆盖 `3m` / `2m` / `2m-512k` 布局对齐、`G76P` 池保留、IP 重算 CRC32、跨 SoC 防错板、外源数据防撞、`bootzpon` 门禁、卸载与回滚全链路仿真。
+
+### 4. GitHub Actions 自动构建全部机型并发布 Release
+工作流 `.github/workflows/build-installers.yml` 支持一次性构建仓库全部型号目标（35 款正式版 + 35 款单板只读探测版 + 2 款通用 SoC 探针 = 72 个目标），并自动发布 GitHub Release：
+
+- **打 tag 自动发布（推荐）**：
+  ```bash
+  git tag v2026.10
+  git push origin v2026.10
+  ```
+  推送 `v*` 标签后，工作流自动构建全部型号、跑主机回归测试与静态安装器、汇总 `SHA256SUMS.txt` / `RELEASE_NOTES.md` / 单卷 `.zip`，并创建（或更新）同 tag 的 Release。
+- **手动触发 Release**：在仓库 Actions 页面选择 `Build ZWRT U-Boot & Installers` → **Run workflow**：
+  - `boards`：`all`（默认）或空格分隔的机型列表（如 `g7615av5 sk_d840l`）；
+  - `include_probe`：是否同时编译 `*_probe` 只读探测版与通用探针；
+  - `release_tag`：填写 tag（如 `v2026.10`）则发布/覆盖更新该 Release，留空则只生成 Actions artifacts 不发布；
+  - `prerelease`：标记为预发布。
+- 构建按 `ZWRT_CI_GROUP_SIZE`（默认每组 12 个目标）拆分为 6 个并行 matrix 任务，逐组构建并执行主机回归测试，最终汇总校验后统一发布。
 
 ---
 
