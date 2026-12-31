@@ -258,8 +258,6 @@ out/build_g7615av5/tools/mkimage -A arm64 -O u-boot -T standalone -C none \
 
 如需编译只读探针版，使用 `zte_<board>_probe_defconfig` 即可。
 
-> 注：为满足 256 KiB 单槽上限，`zwrt_dts_to_uboot.py` 生成的 defconfig 统一关闭 `CONFIG_CMDLINE_EDITING`（仅影响串口交互命令行的行编辑/历史，Web Failsafe CLI 与 `run_command` 路径不受影响），为全部机型释放约 2.4 KiB 空间。
-
 ### 3. 运行主机自动化回归测试
 ```bash
 python3 tools/zwrt_zte/test_zwrt_uboot_host.py out/u-boot-zwrt-*.uimg
